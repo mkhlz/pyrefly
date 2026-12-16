@@ -43,6 +43,13 @@ jobs:
         with:
           toolchain: stable
           components: clippy, rustfmt
+      - name: set up rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: pyrefly-mypy-primer
+          workspaces: |
+            pyrefly_to_test -> ../primer_base/pyrefly_new/target
+            pyrefly_to_test -> ../primer_base/pyrefly_old/target
       - name: Run mypy_primer
         shell: bash
         run: |
