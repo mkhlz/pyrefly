@@ -1380,7 +1380,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 let mut nonquantifieds = Vec::new();
                 self.map_over_union(left, |left| {
                     if let Type::Quantified(q) = left {
-                        quantifieds.push((**q).clone());
+                        quantifieds.push(q.clone());
                     } else {
                         nonquantifieds.push(left.clone());
                     }
@@ -1559,7 +1559,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 .members
                 .iter()
                 .any(|member| self.has_dict_like_member(member)),
-            Type::Quantified(q) if q.is_type_var() => match q.restriction(self) {
+            Type::Quantified(q) if q.is_type_var() => match q.restriction(self).as_ref() {
                 Restriction::Bound(bound) => self.has_dict_like_member(bound),
                 Restriction::Constraints(constraints) => constraints
                     .iter()

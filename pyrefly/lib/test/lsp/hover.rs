@@ -1212,6 +1212,53 @@ def f(c: C) -> None:
 }
 
 #[test]
+fn hover_preserves_implicit_union_aliases_in_imported_function_signatures() {
+    let main = r#"
+import lib
+
+lib.relationship
+#   ^
+"#;
+    let lib = r#"
+from collections.abc import Callable, Sequence
+from typing import Any, Optional, Union
+
+class ColumnClause[T]: ...
+class DMLColumnRole: ...
+class Mapped[T]: ...
+class _HasClauseElement[T]: ...
+
+_ORMColCollectionElement = Union[
+    ColumnClause[Any], DMLColumnRole, Mapped[Any], _HasClauseElement[Any]
+]
+_ORMColCollectionArgument = Union[
+    str,
+    Sequence[_ORMColCollectionElement],
+    Callable[[], Sequence[_ORMColCollectionElement]],
+    Callable[[], _ORMColCollectionElement],
+    _ORMColCollectionElement,
+]
+
+def relationship(
+    foreign_keys: Optional[_ORMColCollectionArgument] = None,
+    remote_side: Optional[_ORMColCollectionArgument] = None,
+    union_arg: Union[_ORMColCollectionArgument, None] = None,
+    pipe_arg: _ORMColCollectionArgument | None = None,
+) -> None: ...
+"#;
+    let report =
+        get_batched_lsp_operations_report(&[("main", main), ("lib", lib)], get_test_report);
+    assert_eq!(
+        report
+            .matches("_ORMColCollectionArgument | None = None")
+            .count(),
+        4,
+        "got: {report}"
+    );
+    assert!(!report.contains("ColumnClause[Any]"), "got: {report}");
+}
+
+#[test]
 fn hover_over_inline_ignore_comment() {
     let code = r#"
 a: int = "test"  # pyrefly: ignore
@@ -5199,6 +5246,29 @@ class Container[T]:
     );
 }
 
+// The binder skips a suite that a static test rules out, so a class there has no variance to show,
+// and that of the class around it is not its own.
+#[test]
+fn hover_on_type_parameter_of_class_in_skipped_suite() {
+    let code = r#"
+class Foo[T]:
+    if False:
+        class Bar[T]: ...
+#                 ^
+"#;
+    let report = get_batched_lsp_operations_report_allow_error(&[("main", code)], get_test_report);
+    assert_eq!(
+        report.trim(),
+        r#"
+# main.py
+4 |         class Bar[T]: ...
+                      ^
+None
+"#
+        .trim()
+    );
+}
+
 #[test]
 fn hover_on_unused_class_type_parameter_shows_covariance() {
     let code = r#"
@@ -6650,5 +6720,39 @@ class Foo:
 "#
         .trim(),
         report.trim(),
+    );
+}
+
+/// The bound of the `cls` that `__new__` takes is read from its class, so hover also shows it when
+/// the module that defines the class has evicted its answers.
+#[test]
+fn hover_on_new_of_class_with_evicted_answers() {
+    let mut env = TestEnv::new();
+    let main_code = "from lib import Foo\nnew = Foo.__new__\n";
+    env.add_with_path("main", "main.py", main_code);
+    env.add_with_path("lib", "lib.py", "class Foo[T, **P]: ...\n");
+    let handle = |name: &str| {
+        Handle::new(
+            ModuleName::from_str(name),
+            ModulePath::memory(PathBuf::from(format!("{name}.py"))),
+            env.sys_info(),
+        )
+    };
+    let (main, lib) = (handle("main"), handle("lib"));
+    let state = State::new(env.config_finder(), TEST_THREAD_COUNT);
+    let mut transaction = state.new_transaction(Require::Exports, None);
+    transaction.set_memory(env.get_memory());
+    transaction.run(slice::from_ref(&lib), Require::Errors, None);
+    transaction.run(slice::from_ref(&main), Require::Everything, None);
+    assert!(transaction.get_answers(&lib).is_none());
+    let position = TextSize::try_from(main_code.find("new =").unwrap()).unwrap();
+    let hover = get_hover(&transaction, &main, position, false).unwrap();
+    let Contents::MarkupContent(markup) = hover.contents else {
+        panic!("expected markdown hover");
+    };
+    assert!(
+        markup.value.contains("Foo[Unknown, ...]"),
+        "{}",
+        markup.value
     );
 }

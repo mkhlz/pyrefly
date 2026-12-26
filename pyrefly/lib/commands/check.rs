@@ -103,6 +103,7 @@ use crate::error::error::print_error_counts;
 use crate::error::legacy::BaselineErrors;
 use crate::error::legacy::LegacyError;
 use crate::error::legacy::LegacyErrors;
+use crate::error::legacy::SuppressedCount;
 use crate::error::legacy::severity_to_str;
 use crate::error::summarize::print_error_summary;
 use crate::error::suppress;
@@ -131,6 +132,9 @@ pub struct CheckResult {
     pub legacy_errors: Vec<LegacyError>,
     /// Number of CLI-visible diagnostics, including those beyond `legacy_errors`.
     pub error_count: usize,
+    /// Errors that ignore comments or a baseline suppress. `None` when the check did not
+    /// report them.
+    pub suppressed_counts: Option<Vec<SuppressedCount>>,
     /// Number of files (modules) that were checked.
     pub checked_file_count: usize,
 }
@@ -142,6 +146,7 @@ impl CheckResult {
 
     fn new(
         errors: &[CollectedDiagnostic<'_>],
+        suppressed: &[CollectedDiagnostic<'_>],
         relative_to: &Path,
         checked_file_count: usize,
     ) -> Self {
@@ -149,6 +154,7 @@ impl CheckResult {
         Self {
             legacy_errors: LegacyErrors::from_errors(relative_to, logged).errors,
             error_count: errors.len(),
+            suppressed_counts: Some(SuppressedCount::from_suppressed(relative_to, suppressed)),
             checked_file_count,
         }
     }
@@ -1896,7 +1902,7 @@ impl IncrementalCheckCommand {
                 &defaults,
                 sourcedb_errors,
                 upsell,
-                |_, _| (),
+                |_, _, _| (),
             );
             transaction.discard_queued_steps();
             result.map(|(status, ())| status)
@@ -2054,7 +2060,7 @@ impl CheckArgs {
             config_finder,
             upsell,
             thread_count,
-            |errors, relative_to| CheckResult::new(errors, relative_to, 0),
+            |errors, suppressed, relative_to| CheckResult::new(errors, suppressed, relative_to, 0),
         )?;
         Ok((
             status,
@@ -2066,8 +2072,8 @@ impl CheckArgs {
     }
 
     /// Run a one-shot type check. Returns the exit status, the number of files checked,
-    /// and what `inspect` makes of the displayed diagnostics, given the path they are
-    /// displayed relative to.
+    /// and what `inspect` makes of the displayed diagnostics and of those that ignore
+    /// comments or a baseline suppress, given the path they are displayed relative to.
     pub(crate) fn run_once_with<R>(
         self,
         version: &str,
@@ -2075,7 +2081,7 @@ impl CheckArgs {
         config_finder: ConfigFinder,
         upsell: UpsellDecision,
         thread_count: ThreadCount,
-        inspect: impl FnOnce(&[CollectedDiagnostic<'_>], &Path) -> R,
+        inspect: impl FnOnce(&[CollectedDiagnostic<'_>], &[CollectedDiagnostic<'_>], &Path) -> R,
     ) -> anyhow::Result<(CommandExitStatus, usize, R)> {
         self.output.validate_outputs()?;
         let mut timings = Timings::new(&self.output);
@@ -2093,7 +2099,11 @@ impl CheckArgs {
         );
         if handles.is_empty() {
             let relative_to = resolve_relative_to(self.output.relative_to.as_ref());
-            return Ok((CommandExitStatus::Success, 0, inspect(&[], &relative_to)));
+            return Ok((
+                CommandExitStatus::Success,
+                0,
+                inspect(&[], &[], &relative_to),
+            ));
         }
 
         let create_state = module_timings.as_deref().map(|t| t.phase("Create state"));
@@ -2203,7 +2213,7 @@ impl CheckArgs {
             require_levels.specified,
             // Snippet checks are interactive ad-hoc inputs — never upsell.
             UpsellDecision::Skip,
-            |errors, relative_to| CheckResult::new(errors, relative_to, 1),
+            |errors, suppressed, relative_to| CheckResult::new(errors, suppressed, relative_to, 1),
         )?;
         Ok((status, check_result))
     }
@@ -2246,7 +2256,7 @@ impl CheckArgs {
         sourcedb_errors: Vec<ConfigError>,
         require: Require,
         upsell: UpsellDecision,
-        inspect: impl FnOnce(&[CollectedDiagnostic<'_>], &Path) -> R,
+        inspect: impl FnOnce(&[CollectedDiagnostic<'_>], &[CollectedDiagnostic<'_>], &Path) -> R,
     ) -> anyhow::Result<(CommandExitStatus, R)> {
         let run = self.prepare_cli_run(timings, transaction, version, handles)?;
         transaction.run(handles, require, None);
@@ -2393,7 +2403,8 @@ impl CheckArgs {
     }
 
     /// Report the diagnostics of a run, and return what `inspect` makes of the diagnostics
-    /// it displays, given the path they are displayed relative to.
+    /// it displays and of those that ignore comments or a baseline suppress, given the path
+    /// they are displayed relative to.
     fn finish_cli_run<R>(
         &self,
         run: PreparedCliRun,
@@ -2403,7 +2414,7 @@ impl CheckArgs {
         defaults: &OutputDefaults,
         mut sourcedb_errors: Vec<ConfigError>,
         upsell: UpsellDecision,
-        inspect: impl FnOnce(&[CollectedDiagnostic<'_>], &Path) -> R,
+        inspect: impl FnOnce(&[CollectedDiagnostic<'_>], &[CollectedDiagnostic<'_>], &Path) -> R,
     ) -> anyhow::Result<(CommandExitStatus, R)> {
         let PreparedCliRun {
             mut timings,
@@ -2515,6 +2526,7 @@ impl CheckArgs {
         // stale rather than merely out of scope.
         let stale_rows = (self.output.prune_baseline || self.output.error_stale_baseline)
             .then_some(StaleRowScope::CheckedOrMissing);
+        let mut suppressed = collected.suppressed.clone();
         let mut ordinary_errors = Vec::new();
         let mut baseline_errors = Vec::new();
         let mut unused_baseline_entries = 0;
@@ -2535,6 +2547,10 @@ impl CheckArgs {
                 .baseline_error_level
                 .or(group.error_level)
                 .unwrap_or(Severity::Ignore);
+            // At level `error`, a matched error is still shown as an error.
+            if error_level < Severity::Error {
+                suppressed.extend(matched.iter().copied());
+            }
             if error_level != Severity::Ignore {
                 baseline_errors.extend(matched.iter().filter(|e| shown_kind(e)).map(|e| {
                     e.with_severity(e.severity().min(error_level))
@@ -2578,7 +2594,7 @@ impl CheckArgs {
             } else {
                 CommandExitStatus::Success
             };
-            return Ok((status, inspect(&[], &relative_to)));
+            return Ok((status, inspect(&[], &suppressed, &relative_to)));
         }
 
         // Filter by the shown severity. Directives are not subject to this
@@ -2954,7 +2970,7 @@ impl CheckArgs {
         } else {
             CommandExitStatus::Success
         };
-        let inspected = inspect(&output_errors, &relative_to);
+        let inspected = inspect(&output_errors, &suppressed, &relative_to);
         drop(phase);
         transaction.set_module_timings(None);
         if let Some(module_timings) = &module_timings {
@@ -2986,6 +3002,9 @@ mod tests {
     use pyrefly_python::module::Module;
     use pyrefly_python::module_name::ModuleName;
     use pyrefly_python::module_path::ModulePath;
+    use pyrefly_util::globs::FilteredGlobs;
+    use pyrefly_util::globs::Globs;
+    use pyrefly_util::globs::HiddenDirFilter;
     use ruff_text_size::TextRange;
     use ruff_text_size::TextSize;
     use serde_json::Value;
@@ -3100,6 +3119,87 @@ mod tests {
             Vec::new(),
             ErrorKind::BadAssignment,
         )
+    }
+
+    /// Check `source` with the extra `args`, and return the number of errors and the
+    /// suppressed counts of the result.
+    fn count_suppressed(root: &Path, source: &str, args: &[&str]) -> (usize, Value) {
+        let path = root.join("main.py");
+        fs::write(&path, source).unwrap();
+        let mut config = ConfigFile::default();
+        config.interpreters.skip_interpreter_query = true;
+        config.configure();
+
+        let mut argv = vec![
+            "check",
+            "--summary=none",
+            "--relative-to",
+            root.to_str().unwrap(),
+        ];
+        argv.extend(args);
+        let (_, check_result) = CheckArgs::parse_from(argv)
+            .run_once(
+                "test",
+                Box::new(FilteredGlobs::new(
+                    Globs::new(vec![path.display().to_string()]).unwrap(),
+                    Globs::default(),
+                    None,
+                    HiddenDirFilter::Disabled,
+                )),
+                ConfigFinder::new_constant(ArcId::new(config)),
+                UpsellDecision::Skip,
+                ThreadCount::Inline,
+            )
+            .unwrap();
+        (
+            check_result.error_count,
+            serde_json::to_value(check_result.suppressed_counts).unwrap(),
+        )
+    }
+
+    #[test]
+    fn check_result_counts_suppressed_errors() {
+        let temp = TempDir::new().unwrap();
+        let source = "x: int = ''  # pyrefly: ignore[bad-assignment]\ny: int = ''  # type: ignore\nz: int = ''\n";
+        assert_eq!(
+            count_suppressed(temp.path(), source, &[]),
+            (
+                1,
+                serde_json::json!([{"path": "main.py", "name": "bad-assignment", "count": 2}])
+            ),
+        );
+    }
+
+    #[test]
+    fn check_result_counts_baselined_errors() {
+        let temp = TempDir::new().unwrap();
+        let baseline = temp.path().join("baseline.json");
+        let baseline = baseline.to_str().unwrap();
+        let source = "x: int = ''  # type: ignore\ny: int = ''\n";
+        let counts = |count: usize| serde_json::json!([{"path": "main.py", "name": "bad-assignment", "count": count}]);
+
+        assert_eq!(
+            count_suppressed(
+                temp.path(),
+                source,
+                &["--baseline", baseline, "--update-baseline"]
+            ),
+            (1, counts(1)),
+            "The run that adds an error to the baseline still reports it",
+        );
+        assert_eq!(
+            count_suppressed(temp.path(), source, &["--baseline", baseline]),
+            (0, counts(2)),
+        );
+        assert_eq!(
+            count_suppressed(
+                temp.path(),
+                source,
+                &["--baseline", baseline, "--baseline-error-level=error"]
+            ),
+            (1, counts(1)),
+            "A baselined error that is still shown as an error is not suppressed",
+        );
     }
 
     #[test]
@@ -4632,5 +4732,76 @@ def go(w: Widget) -> int:
     fn upsell_is_silent_for_user_override() {
         let s = upsell_string(SynthesizedPresetReason::UserOverride);
         assert!(s.is_empty(), "expected no upsell, got {s:?}");
+    }
+
+    #[test]
+    fn check_single_file_resolves_imports_inside_bundled_third_party_stubs() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        let pkg_dir = root.join("pkg");
+        let site_packages = root.join("sp");
+        fs::create_dir_all(&pkg_dir).unwrap();
+        fs::create_dir_all(site_packages.join("sklearn")).unwrap();
+        fs::create_dir_all(site_packages.join("numpy")).unwrap();
+
+        fs::write(
+            root.join(ConfigFile::PYPROJECT_FILE_NAME),
+            "[tool.pyrefly]\n\
+             python-version = \"3.12\"\n\
+             project-includes = [\"pkg\"]\n\
+             site-packages-path = [\"sp\"]\n\
+             skip-interpreter-query = true\n\
+             [tool.pyrefly.errors]\n\
+             untyped-import = false\n",
+        )
+        .unwrap();
+        fs::write(site_packages.join("sklearn/__init__.py"), "").unwrap();
+        fs::write(site_packages.join("sklearn/dummy.py"), "").unwrap();
+        fs::write(site_packages.join("numpy/py.typed"), "").unwrap();
+        fs::write(
+            site_packages.join("numpy/__init__.pyi"),
+            "class ndarray: ...\n",
+        )
+        .unwrap();
+        fs::write(
+            site_packages.join("numpy/random.pyi"),
+            "class RandomState: ...\n",
+        )
+        .unwrap();
+
+        let repro = pkg_dir.join("repro.py");
+        fs::write(
+            &repro,
+            "from typing import assert_type\n\
+             from numpy import ndarray\n\
+             from sklearn.dummy import DummyClassifier\n\
+             \n\
+             assert_type(DummyClassifier().predict(None), ndarray)\n",
+        )
+        .unwrap();
+
+        let full_args =
+            FullCheckArgs::try_parse_from(["check", "--summary=none", repro.to_str().unwrap()])
+                .unwrap();
+        let (files_to_check, config_finder, upsell) = full_args
+            .files
+            .resolve(full_args.config_override, None)
+            .unwrap();
+        let (status, check_result) = full_args
+            .args
+            .run_once(
+                "test",
+                files_to_check,
+                config_finder,
+                upsell,
+                ThreadCount::Inline,
+            )
+            .unwrap();
+        assert!(
+            matches!(status, CommandExitStatus::Success),
+            "expected single-file check to succeed, got {status:?} with {} errors",
+            check_result.error_count
+        );
+        assert_eq!(check_result.error_count, 0);
     }
 }

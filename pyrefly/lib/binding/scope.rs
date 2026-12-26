@@ -5619,7 +5619,20 @@ impl Scopes {
     /// Used to bind names in comprehension and lambda scopes, where we
     /// don't have `Definitions` to work from so we discover the names during
     /// the main AST traversal in bindings.
+    ///
+    /// A name that the scope declares `global` or `nonlocal` stays a capture: the target writes to
+    /// the captured name, and is no definition in this scope.
     pub(crate) fn add_lvalue_to_current_static(&mut self, x: &Expr) {
+        if let Expr::Name(name) = x
+            && self
+                .current()
+                .stat
+                .0
+                .get(&name.id)
+                .is_some_and(|info| matches!(info.style, StaticStyle::MutableCapture(..)))
+        {
+            return;
+        }
         self.current_mut().stat.expr_lvalue(x);
     }
 
@@ -5981,6 +5994,16 @@ impl Scopes {
         if !matches!(kind, TerminationKind::StaticTest) {
             flow.facts.is_definitely_unreachable = true;
         }
+    }
+
+    /// Start the next cell of a notebook, which can run without the cells before it: the flow is
+    /// live again, with the names that the earlier cells bound.
+    pub(crate) fn start_notebook_cell(&mut self) {
+        let facts = &mut self.current_mut().flow.facts;
+        facts.has_terminated = false;
+        facts.terminated_by_raise = false;
+        facts.is_definitely_unreachable = false;
+        facts.last_stmt_expr = None;
     }
 
     pub(crate) fn set_definitely_unreachable(&mut self, is_definitely_unreachable: bool) {
@@ -11231,7 +11254,9 @@ impl<'a> BindingsBuilder<'a> {
         // reaches this one.
         let mut decided_earlier = false;
         let last = values.len().saturating_sub(1);
-        for (i, value) in values.iter_mut().enumerate() {
+        let last_end = values.last().map(|value| value.range().end());
+        let mut values = values.iter_mut().enumerate().peekable();
+        while let Some((i, value)) = values.next() {
             let tested = i < last || last_tested;
             let (false_path, ops) =
                 self.bind_test_from(value, &mut usage.as_condition(), start, tested);
@@ -11248,7 +11273,14 @@ impl<'a> BindingsBuilder<'a> {
                 }
             }
             // An operand that always decides the operation makes the rest of it unreachable.
-            if static_value == short_circuit {
+            if static_value == short_circuit && !decided_earlier {
+                if let Some((_, next)) = values.peek()
+                    && let Some(end) = last_end
+                    && !self.scopes.has_terminated()
+                {
+                    // No other checker reports such an operand, so it is not reported either.
+                    self.record_unchecked(TextRange::new(next.range().start(), end));
+                }
                 self.scopes.set_definitely_unreachable(true);
                 decided_earlier = true;
             }

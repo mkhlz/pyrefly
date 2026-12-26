@@ -887,7 +887,7 @@ impl CalcStack {
         self.scc_stack.borrow().is_empty()
     }
 
-    /// Borrow the SCC stack for iteration (used in debug output).
+    /// Borrow the SCC stack to read it.
     fn borrow_scc_stack(&self) -> std::cell::Ref<'_, Vec<Scc>> {
         self.scc_stack.borrow()
     }
@@ -1312,9 +1312,13 @@ impl CalcStack {
             let needs_completion_check =
                 matches!(top_scc.owner, SccOwner::Phase0(_) | SccOwner::Caller(_));
             let answer = top_scc.iterative.answers.insert_current(target, answer);
-            top_scc
-                .node_state
-                .insert(target.dupe(), SccNodeState::Done { errors, traces });
+            top_scc.node_state.insert(
+                target.dupe(),
+                SccNodeState::Done {
+                    errors,
+                    traces: Box::new(traces),
+                },
+            );
             (needs_completion_check, answer_scope.retain_answer(answer))
         };
         // Without a driver, SCC members are completing through the normal
@@ -1528,7 +1532,7 @@ enum SccNodeState {
         /// Errors collected during solving. None during Phase 0 (cold start).
         errors: Option<ErrorCollector>,
         /// Trace side effects collected during solving. None during Phase 0.
-        traces: Option<TraceSideEffects>,
+        traces: Box<Option<TraceSideEffects>>,
     },
 }
 
@@ -1809,7 +1813,10 @@ impl Scc {
                 .expect("Done SCC node must have a current answer")
         } else {
             let answer = self.iterative.answers.insert_current(current, answer);
-            *state = SccNodeState::Done { errors, traces };
+            *state = SccNodeState::Done {
+                errors,
+                traces: Box::new(traces),
+            };
             answer
         }
     }
@@ -1980,7 +1987,7 @@ impl Scc {
                     .take()
                     .expect("answer generation index must identify one answer");
                 match node_state {
-                    SccNodeState::Done { errors, traces } => (calc_id, answer, errors, traces),
+                    SccNodeState::Done { errors, traces } => (calc_id, answer, errors, *traces),
                     SccNodeState::Fresh
                     | SccNodeState::InProgress
                     | SccNodeState::HasPlaceholder(_) => {
@@ -2428,9 +2435,8 @@ impl<Ans: LookupAnswer> TypeEnv for AnswersSolver<'_, '_, Ans> {
 
     /// May solve the class's `KeyTParams` on demand, so no variable lock may be held across
     /// this call.
-    fn class_tparams<'a>(&'a self, cls: &'a Class) -> &'a TParams {
-        self.get_class_tparams(cls)
-            .map_or(TParams::empty_ref(), |tparams| &**tparams)
+    fn class_tparams<'a>(&'a self, cls: &'a Class) -> &'a Arc<TParams> {
+        self.get_class_tparams(cls).unwrap_or(TParams::empty_arc())
     }
 
     /// May solve the declaration's restriction on demand.
@@ -3791,7 +3797,6 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     fn iterative_resolve_scc(&self, mut scc: Scc) {
         let driver = scc.start_driver();
         let mut demotions: u32 = 0;
-        let mut exceeded_max_iterations = false;
 
         // Initial cold start at iteration 1.
         scc.reset_for_cold_start();
@@ -3812,6 +3817,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 !solver.stack().sccs_is_empty(),
                 "iterative SCC disappeared while its driver was active"
             );
+            solver.report_non_convergence();
 
             // Take the SCC to inspect its iteration outcome. A merge may have
             // transferred it to an older driver or absorbed an active caller;
@@ -3838,66 +3844,82 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 continue;
             }
 
-            if scc.has_converged(|idx, old, new| self.answers_equal(idx, old, new)) {
-                break;
-            }
-
             // Max iterations check: must happen after pop (so nodes are still
             // Done) but before advance (which resets nodes to Fresh).
-            if scc.iteration() >= MAX_ITERATIONS {
-                exceeded_max_iterations = true;
+            if scc.has_converged(|idx, old, new| self.answers_equal(idx, old, new))
+                || scc.iteration() >= MAX_ITERATIONS
+            {
                 break;
             }
 
             scc.advance_to_next_warm_iteration();
         }
 
-        // Report non-convergence errors only at the recursion break points —
-        // the bindings where `InProgressWithPreviousAnswer` was hit, i.e., where
-        // the cycle was broken by returning a previous-iteration answer. Other
-        // non-converging members are downstream consequences and would produce
-        // noisy duplicate errors.
-        if exceeded_max_iterations {
-            for (calc_id, node_state) in &mut scc.node_state {
-                if !scc.iterative.recursion_breaks.contains(calc_id) {
-                    continue;
-                }
-                // Only a member that finished the final iteration has an answer to report.
-                let SccNodeState::Done { errors, .. } = node_state else {
-                    continue;
-                };
-                let errors = errors
-                    .as_ref()
-                    .expect("a final non-convergent SCC member must have collected errors");
-                // A cross-module member's module is looked up as it is for publication. If its
-                // Answers are gone, another worker published its Solutions, and publication
-                // discards this member's errors as well.
-                let member_answers = if self.is_same_module(calc_id) {
-                    self.current.dupe()
-                } else {
-                    let Some(answers) = self.answers.answers_in_module(calc_id) else {
-                        continue;
-                    };
-                    answers
-                };
-                let current = scc
-                    .iterative
-                    .answers
-                    .get_current(calc_id)
-                    .expect("Done SCC node must have a current answer");
-                let previous = scc.iterative.answers.get_previous(calc_id);
-                dispatch_anyidx!(
-                    &calc_id.1,
-                    self,
-                    report_non_convergent_member,
-                    current,
-                    previous,
-                    &member_answers,
-                    errors
-                );
-            }
-        }
         self.commit_final_answers(scc);
+    }
+
+    /// Report non-convergence errors for the top SCC if this was its last iteration.
+    ///
+    /// Report them only at the recursion break points: the bindings where
+    /// `InProgressWithPreviousAnswer` was hit, i.e., where the cycle was broken by returning a
+    /// previous-iteration answer. Other non-converging members are downstream consequences and
+    /// would produce noisy duplicate errors.
+    ///
+    /// Printing a type can read a member of the SCC, such as the bound of a type parameter. The SCC
+    /// must still be on the stack then, so that the read gets the member's answer. Between the time
+    /// the SCC is popped and the time it is published, such a read would solve the whole SCC again,
+    /// without end. If the read is made by a calculation outside the SCC, that calculation joins the
+    /// SCC, which restarts, as in every other iteration.
+    fn report_non_convergence(&self) {
+        let reported: Vec<_> = {
+            let scc_stack = self.stack().borrow_scc_stack();
+            let scc = scc_stack
+                .last()
+                .expect("a driven SCC is on the stack until its driver takes it");
+            let answers = &scc.iterative.answers;
+            if scc.iteration() < MAX_ITERATIONS || answers.needs_demotion() {
+                return;
+            }
+            scc.iterative
+                .recursion_breaks
+                .iter()
+                // Only a member that finished the final iteration has an answer to report.
+                .filter(|id| matches!(scc.node_state.get(*id), Some(SccNodeState::Done { .. })))
+                .map(|id| {
+                    let current = answers
+                        .find_current(id)
+                        .expect("Done SCC node must have a current answer");
+                    let previous = answers.find_previous(id);
+                    (
+                        id.dupe(),
+                        self.answer_scope.retain_answer(current),
+                        previous.map(|answer| self.answer_scope.retain_answer(answer)),
+                    )
+                })
+                .collect()
+        };
+        for (calc_id, current, previous) in reported {
+            // A cross-module member's module is looked up as it is for publication. If its
+            // Answers are gone, another worker published its Solutions, and publication
+            // discards this member's errors as well.
+            let member_answers = if self.is_same_module(&calc_id) {
+                self.current.dupe()
+            } else {
+                let Some(answers) = self.answers.answers_in_module(&calc_id) else {
+                    continue;
+                };
+                answers
+            };
+            dispatch_anyidx!(
+                &calc_id.1,
+                self,
+                report_non_convergent_member,
+                &calc_id,
+                current,
+                previous,
+                &member_answers
+            );
+        }
     }
 
     /// The answer of the loop phi `current`, whose loop the value `entering` enters, in a cold
@@ -4765,10 +4787,10 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     fn report_non_convergent_member<K: Solve<Ans>>(
         &self,
         idx: Idx<K>,
+        calc_id: &CalcId,
         current: &AnyAnswer,
         previous: Option<&AnyAnswer>,
         member_answers: &Arc<Answers>,
-        errors: &ErrorCollector,
     ) where
         AnswerTable: TableKeyed<K, Value = AnswerEntry<K>>,
         BindingTable: TableKeyed<K, Value = BindingEntry<K>>,
@@ -4793,15 +4815,25 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         } else {
             "result"
         };
+        // This can solve other bindings, so it comes before borrowing the SCC stack.
+        let message = format!(
+            "Fixpoint iteration did not converge. \
+             Inferred {} `{}`. Adding annotations may help.",
+            noun,
+            typed_answer.display_with(self),
+        );
+        let scc_stack = self.stack().borrow_scc_stack();
+        let Some(SccNodeState::Done {
+            errors: Some(errors),
+            ..
+        }) = scc_stack.last().and_then(|scc| scc.node_state.get(calc_id))
+        else {
+            unreachable!("a final non-convergent SCC member must have collected errors")
+        };
         let mut builder = errors.error_builder(
             K::range_with(idx, member_bindings),
             ErrorKind::NonConvergentRecursion,
-            format!(
-                "Fixpoint iteration did not converge. \
-                 Inferred {} `{}`. Adding annotations may help.",
-                noun,
-                typed_answer.display_with(self),
-            ),
+            message,
         );
         // If PYREFLY_FIXPOINT_DETAILS=1 is set, we output much more detailed information useful
         // for explaining or debugging nonconvergence in terms of Pyrefly internals.
@@ -4843,7 +4875,7 @@ mod scc_tests {
     use std::panic::AssertUnwindSafe;
     use std::panic::catch_unwind;
 
-    use pyrefly_build::handle::SitePackagePath;
+    use pyrefly_build::handle::ImporterEnvironment;
     use pyrefly_types::lit_int::LitInt;
     use pyrefly_types::literal::Lit;
     use vec1::vec1;
@@ -4854,7 +4886,7 @@ mod scc_tests {
     fn done_for_test() -> SccNodeState {
         SccNodeState::Done {
             errors: None,
-            traces: None,
+            traces: Box::new(None),
         }
     }
 
@@ -5986,7 +6018,7 @@ mod scc_tests {
             CalcId(
                 own.0
                     .dupe()
-                    .with_importer_site_package_path(Some(SitePackagePath::new(vec![
+                    .with_importer_environment(Some(ImporterEnvironment::new(vec![
                         PathBuf::from(path),
                     ]))),
                 own.1.dupe(),

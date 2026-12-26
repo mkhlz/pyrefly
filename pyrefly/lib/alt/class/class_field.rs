@@ -57,6 +57,7 @@ use pyrefly_types::quantified::QuantifiedOrigin;
 use pyrefly_types::read_only::IsFinalVariableInitialized;
 use pyrefly_types::read_only::ReadOnlyReason;
 use pyrefly_types::simplify::unions;
+use pyrefly_types::type_var::PreInferenceVariance;
 use pyrefly_types::type_var::Restriction;
 use pyrefly_types::typed_dict::TypedDictField;
 use pyrefly_types::types::AnyStyle;
@@ -851,13 +852,13 @@ impl ClassField {
             ty.subst_self_type_mut(&self_type);
             match ty {
                 Type::Function(_) | Type::Overload(_) => {
-                    ty.subst_mut_fn(&mut |q| mp.get(q).map(|ty| (*ty).clone()))
+                    ty.subst_mut_fn(&mut |q| mp.get(&q.id()).map(|ty| (*ty).clone()))
                 }
                 Type::Forall(f) if matches!(f.body, Forallable::Function(_)) => {
-                    ty.subst_mut_fn(&mut |q| mp.get(q).map(|ty| (*ty).clone()))
+                    ty.subst_mut_fn(&mut |q| mp.get(&q.id()).map(|ty| (*ty).clone()))
                 }
                 Type::ClassType(cls) if cls.partialmethod_signature().is_some() => {
-                    ty.subst_mut_fn(&mut |q| mp.get(q).map(|ty| (*ty).clone()))
+                    ty.subst_mut_fn(&mut |q| mp.get(&q.id()).map(|ty| (*ty).clone()))
                 }
                 _ => {
                     let mut qs: SmallSet<&Quantified> = SmallSet::new();
@@ -1107,21 +1108,26 @@ impl ClassField {
         }
     }
 
-    /// The declared type and qualifiers of this field, if it is annotated like a TypedDict field.
+    /// The type and qualifiers of this field, if it is annotated like a TypedDict field.
+    ///
+    /// The type comes from the field and not from its annotation, because only the former is
+    /// specialized when the field is inherited from a generic TypedDict.
     fn typed_dict_annotation(&self) -> Option<(&Type, &[Qualifier])> {
         match &self.0 {
             ClassFieldInner::ClassAttribute {
+                ty,
                 annotation:
                     Some(Annotation {
-                        ty: Some(ty),
+                        ty: Some(_),
                         qualifiers,
                     }),
                 ..
             }
             | ClassFieldInner::InstanceAttribute {
+                ty,
                 annotation:
                     Some(Annotation {
-                        ty: Some(ty),
+                        ty: Some(_),
                         qualifiers,
                     }),
                 ..
@@ -1572,7 +1578,7 @@ fn make_bound_method<Ans: LookupAnswer>(
         |meta: &FuncMetadata| !meta.flags.is_staticmethod && !meta.flags.is_classmethod;
     make_bound_method_helper(heap, instance.to_type(heap, solver), attr, &should_bind, solver).map(|mut method| {
         if let InstanceKind::TypeVar(q) = &instance.kind
-            && let Restriction::Constraints(constraints) = q.restriction(solver)
+            && let Restriction::Constraints(constraints) = &*q.restriction(solver)
         {
             let is_constraint = |ty: &Type| {
                 matches!(ty, Type::ClassType(cls) if cls.class_object() == instance.class && cls.targs() == instance.targs)
@@ -1880,6 +1886,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         let metadata = self.get_metadata_for_class(class);
         if metadata.is_typed_dict() {
             return self.calculate_typed_dict_field(
+                class,
                 metadata,
                 name,
                 range,
@@ -4015,7 +4022,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         class.name(self),
                     ),
                 );
-                (qs_owner.push((*q).clone()), ts.push(q.as_gradual_type(self)))
+                (qs_owner.push((*q).clone()).id(), ts.push(q.as_gradual_type(self)))
             })
             .collect::<SmallMap<_, _>>();
         drop(qs);
@@ -4025,21 +4032,16 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     }
 
     /// Creates a Quantified for a class's "self" type.
-    fn get_self_quantified(
-        &self,
-        class: &Class,
-        instance_type: ClassType,
-        origin: QuantifiedOrigin,
-    ) -> Quantified {
+    fn get_self_quantified(&self, class: &Class, origin: QuantifiedOrigin) -> Quantified {
         let identity = QuantifiedIdentity::new(
             class.module_key(),
             AnchorIndex::first(QuantifiedAnchor::Class(class.index())),
             origin,
         );
-        Quantified::receiver(
-            identity,
+        Quantified::type_var(
             Name::new(format!("Self@{}", class.name(self))),
-            self.heap.mk_class_type(instance_type),
+            identity,
+            PreInferenceVariance::Undefined,
         )
     }
 
@@ -4095,7 +4097,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         Some(tparams) => {
                             let any = self.heap.mk_any_implicit();
                             p.clone()
-                                .subst(&tparams.iter().map(|q| (q, &any)).collect())
+                                .subst(&tparams.iter().map(|q| (q.id(), &any)).collect())
                         }
                         None => p.clone(),
                     };
@@ -4145,9 +4147,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         // quantified to capture `cls`. Note that `__new__` is the only method that needs this
         // special case because it's not legal to use `Self` in other static methods.
         let self_quantified = if field_name == &dunder::NEW
-            && let InstanceKind::ClassType(cls) = &instance.kind
+            && let InstanceKind::ClassType(_) = &instance.kind
         {
-            Some(self.get_self_quantified(instance.class, (*cls).clone(), QuantifiedOrigin::SelfOf))
+            Some(self.get_self_quantified(instance.class, QuantifiedOrigin::SelfOf))
         } else {
             None
         };
@@ -4323,7 +4325,6 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         let self_quantified = needs_self_quantified.then(|| {
             self.get_self_quantified(
                 cls.class_object(),
-                cls.class_type().clone(),
                 if field_name == &dunder::NEW {
                     QuantifiedOrigin::SelfOf
                 } else {
@@ -4636,10 +4637,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         // Object construction (`__new__`, `__init__`, `__init_subclass__`) and `__class__`
         // should not participate in override checks unless the user explicitly opts in with `@override`.
         if !is_explicit_override
-            && (field_name == &dunder::NEW
-                || field_name == &dunder::INIT
-                || field_name == &dunder::INIT_SUBCLASS
-                || field_name == &dunder::CLASS)
+            && (dunder::CONSTRUCTORS.contains(field_name) || field_name == &dunder::CLASS)
         {
             return false;
         }
@@ -4854,11 +4852,16 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
         if matches!(class_field.1, IsInherited::No) && !is_explicit_override {
             return;
         }
-        if !self.should_check_field_for_override_consistency(
-            field_name,
-            metadata,
-            is_explicit_override,
-        ) {
+        // Constructors can change the parent's signature, so without `@override` the only
+        // check is that no parent declares them `@final`.
+        let check_final_only = !is_explicit_override && dunder::CONSTRUCTORS.contains(field_name);
+        if !check_final_only
+            && !self.should_check_field_for_override_consistency(
+                field_name,
+                metadata,
+                is_explicit_override,
+            )
+        {
             return;
         }
 
@@ -4957,6 +4960,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         parent.name(self)
                     ),
                 );
+                continue;
+            }
+            if check_final_only {
                 continue;
             }
             if want_class_field.has_explicit_annotation() && class_field.has_explicit_annotation() {
@@ -5463,6 +5469,9 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         .emit();
                 }
             }
+        }
+        if check_final_only {
+            return;
         }
         if is_explicit_override && !parent_attr_found && !parent_has_any {
             self.error(

@@ -1778,7 +1778,7 @@ def h(c: bool) -> None:
         sys.exit(1)
     else:
         sys.exit(2)
-    print(x)  # E: This code is unreachable  # E: `x` is uninitialized
+    print(x)  # E: This code is unreachable
 "#,
 );
 
@@ -4489,5 +4489,53 @@ class Bar:
                     x = 1
             finally:
                 del x  # E: `x` may be uninitialized
+"#,
+);
+
+// A walrus that writes to a name declared `global` or `nonlocal` gives the captured name its value,
+// however many functions do so.
+testcase!(
+    test_walrus_to_mutable_capture,
+    r#"
+from typing import Any, Literal, assert_type
+
+def f() -> None:
+    global x
+    print(x := 1)
+
+def g() -> None:
+    global x
+    print(x := "s")
+    assert_type(x, Literal["s"])
+
+def h() -> None:
+    assert_type(x, int | str)
+
+def outer(y: Any) -> None:
+    y = 0
+    def inner() -> None:
+        nonlocal y
+        print(y := 1)
+        assert_type(y, Literal[1])
+    inner()
+"#,
+);
+
+// CPython checks the order of a declaration and the assignments before it at compile time, in a
+// suite that never runs too.
+testcase!(
+    test_assignment_before_declaration_in_skipped_suite,
+    r#"
+def f() -> None:
+    if False:
+        x = 1  # E: This code is unreachable
+        global x  # E: `x` was assigned in the current scope before the global declaration
+
+def g() -> None:
+    y = 1
+    def h() -> None:
+        if False:
+            y = 2  # E: This code is unreachable
+            nonlocal y  # E: `y` was assigned in the current scope before the nonlocal declaration
 "#,
 );

@@ -40,10 +40,12 @@ use ruff_python_ast::ModModule;
 use ruff_python_ast::visitor::Visitor;
 use ruff_python_ast::visitor::walk_expr;
 use ruff_text_size::Ranged;
+use ruff_text_size::TextRange;
 use ruff_text_size::TextSize;
 use starlark_map::small_map::SmallMap;
 use starlark_map::small_set::SmallSet;
 
+use crate::binding::bindings::ranges_contain;
 use crate::error::baseline::BaselineProcessor;
 use crate::error::baseline::StaleRowScope;
 use crate::error::baseline::TrackedBaselineProcessor;
@@ -295,10 +297,29 @@ pub(crate) struct LoadErrors {
     pub(crate) load: Arc<Load>,
     pub(crate) parse_errors: Option<ModuleDiagnostics>,
     pub(crate) binding_errors: Option<ModuleDiagnostics>,
+    /// The module's unchecked code, as merged ranges. See `BindingsBuilder::record_unchecked`.
+    pub(crate) unchecked: Option<Arc<[TextRange]>>,
     pub(crate) solve_errors: Option<ModuleDiagnostics>,
     pub(crate) import_cycle_errors: Option<ModuleDiagnostics>,
     pub(crate) module_ranges: Option<Arc<ModuleRanges>>,
     pub(crate) config: ArcId<ConfigFile>,
+}
+
+/// Whether `error` depends on the code running, so that unchecked code does not report it.
+/// Unchecked code drops only such errors. The diagnostics of the load and parse phases do not
+/// depend on it, nor do syntax errors, which CPython reports at compile time wherever the code is,
+/// nor the diagnostics that label the unchecked code itself, nor the errors reported
+/// `regardless_of_reachability`, such as the binder's checks of `global` and `nonlocal`
+/// declarations, which CPython also makes at compile time.
+fn depends_on_running(error: &Error) -> bool {
+    !error.is_regardless_of_reachability()
+        && !matches!(
+            error.error_kind(),
+            ErrorKind::ParseError
+                | ErrorKind::InvalidSyntax
+                | ErrorKind::Unreachable
+                | ErrorKind::InactiveCode
+        )
 }
 
 /// Below this many modules, `Errors` collates on the calling thread, where the work is
@@ -476,17 +497,17 @@ impl Errors {
 
     /// Collate one module's diagnostics, or `None` if the module does not report any.
     /// Each category of the result is sorted by range.
-    fn collect_module_error_refs(
-        LoadErrors {
+    fn collect_module_error_refs(module: &LoadErrors) -> Option<BorrowedCollectedErrors<'_>> {
+        let LoadErrors {
             load,
             parse_errors,
             binding_errors,
+            unchecked,
             solve_errors,
             import_cycle_errors,
             module_ranges,
             config,
-        }: &LoadErrors,
-    ) -> Option<BorrowedCollectedErrors<'_>> {
+        } = module;
         if load.error_style == ErrorStyle::Never {
             return None;
         }
@@ -497,24 +518,33 @@ impl Errors {
         let parse_errors = parse_errors
             .as_ref()
             .expect("a module with module_ranges must have parse diagnostics");
-        // Collect in the order the phases run, so diagnostics at an equal range
-        // stay in phase order.
-        let snapshots: Vec<&ModuleDiagnostics> = [&load.load_errors, parse_errors]
-            .into_iter()
-            .chain(binding_errors)
+        let unchecked = unchecked.as_deref().unwrap_or_default();
+        let checked = binding_errors
+            .iter()
             .chain(solve_errors)
             .chain(import_cycle_errors)
+            .flat_map(ModuleDiagnostics::iter)
+            .filter(|error| {
+                !depends_on_running(error) || !ranges_contain(unchecked, error.range())
+            });
+        // Collect in the order the phases run, so diagnostics at an equal range
+        // stay in phase order.
+        let errors: Vec<&Error> = load
+            .load_errors
+            .iter()
+            .chain(parse_errors.iter())
+            .chain(checked)
             .collect();
-        let mut errors = BorrowedCollectedErrors::default();
-        ErrorCollector::collect_snapshots_into(
+        let mut collected = BorrowedCollectedErrors::default();
+        ErrorCollector::collect_module_into(
             &load.module_info,
-            &snapshots,
+            errors,
             &error_config,
             &ranges.multi_line,
             &ranges.ignore_all,
-            &mut errors,
+            &mut collected,
         );
-        Some(errors)
+        Some(collected)
     }
 
     /// Match the diagnostics of `group` against its baseline file, moving the matched ones to
@@ -752,14 +782,15 @@ impl Errors {
     /// gives it, which decides its category, except that a comment that suppresses its own
     /// `unused-ignore` diagnostic puts it in `suppressed`.
     fn collect_unused_ignore_errors_for_module<'a>(
-        LoadErrors {
+        load_errors: &LoadErrors,
+        affected: impl Iterator<Item = &'a Error>,
+    ) -> CollectedErrors {
+        let LoadErrors {
             load,
             module_ranges,
             config,
             ..
-        }: &LoadErrors,
-        affected: impl Iterator<Item = &'a Error>,
-    ) -> CollectedErrors {
+        } = load_errors;
         if load.error_style == ErrorStyle::Never {
             return CollectedErrors::default();
         }
@@ -846,8 +877,23 @@ impl Errors {
             }
         }
 
+        // A suppression in unchecked code may be needed under another configuration, and nothing
+        // it could suppress is reported under this one, so it is never reported as unused. A
+        // suppression applies to the errors that start on its line, so it is in unchecked code
+        // when the code on its line starts there.
+        let unchecked = load_errors.unchecked.as_deref().unwrap_or_default();
+        let contents = module.lined_buffer().contents();
         let mut result = CollectedErrors::default();
         for (applies_to_line, suppressions) in module.ignore().iter() {
+            let line_start = module.lined_buffer().line_start(*applies_to_line);
+            let indent = contents[line_start.to_usize()..]
+                .chars()
+                .take_while(|c| matches!(c, ' ' | '\t' | '\x0c'))
+                .count();
+            let code_start = line_start + TextSize::try_from(indent).expect("indent fits in u32");
+            if ranges_contain(unchecked, TextRange::empty(code_start)) {
+                continue;
+            }
             for supp in suppressions {
                 if !module.ignore().malformed().is_empty() {
                     let start = module.lined_buffer().line_start(supp.comment_line())
@@ -1345,6 +1391,46 @@ def f() -> int:
         assert_eq!(unused.len(), 1);
         assert_eq!(unused[0].module().name(), ModuleName::from_str("unused"));
         assert!(unused[0].msg().contains("bad-return"));
+    }
+
+    // A suppression in unchecked code may be needed under another configuration, but one on a
+    // line whose code starts before the unchecked code is checked like any other.
+    #[test]
+    fn test_ignores_in_unchecked_code_are_never_unused() {
+        let contents = r#"
+import sys
+
+def f() -> None:
+    return
+    x: int = "foo"  # pyrefly: ignore[bad-assignment]
+
+if sys.platform == "win32":
+    y: int = "foo"  # pyrefly: ignore[bad-assignment]
+
+z: int = 1  # pyrefly: ignore[bad-assignment]
+w = True or len(1)  # pyrefly: ignore[bad-argument-type]
+"#;
+        let (errors, _tdir) = get_errors(contents);
+        let collected = errors.collect_errors();
+        let unused = errors.collect_unused_ignore_errors(&collected);
+        assert_eq!(
+            unused
+                .iter()
+                .map(|error| error.display_range().start.line_within_file().get())
+                .collect::<Vec<_>>(),
+            vec![11, 12],
+            "only the suppressions whose lines start in checked code are unused"
+        );
+    }
+
+    // A form feed may start the indentation of a line, as Python allows.
+    #[test]
+    fn test_ignore_in_unchecked_code_after_form_feed_is_never_unused() {
+        let contents = "def f() -> None:\n    return\n\x0c    x: int = \"foo\"  # pyrefly: ignore[bad-assignment]\n";
+        let (errors, _tdir) = get_errors(contents);
+        let collected = errors.collect_errors();
+        let unused = errors.collect_unused_ignore_errors(&collected);
+        assert!(unused.is_empty(), "the suppression is in unchecked code");
     }
 
     #[test]

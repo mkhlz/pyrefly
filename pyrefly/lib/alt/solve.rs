@@ -34,7 +34,6 @@ use pyrefly_types::env::TypeEnv;
 use pyrefly_types::facet::FacetChain;
 use pyrefly_types::facet::FacetKind;
 use pyrefly_types::function::BodyKind;
-use pyrefly_types::identity::IdentityIgnored;
 use pyrefly_types::known_class::KnownClass;
 use pyrefly_types::literal::Lit;
 use pyrefly_types::literal::LitStyle;
@@ -331,7 +330,7 @@ impl AliasExpansionBudget {
         depth: usize,
     ) -> Result<(), AliasTooComplex> {
         self.spend(args.len())?;
-        let substitutions: SmallMap<_, _> = params.iter().zip(args).collect();
+        let substitutions: SmallMap<_, _> = params.iter().map(Quantified::id).zip(args).collect();
         if substitutions.is_empty() {
             return Ok(());
         }
@@ -340,7 +339,7 @@ impl AliasExpansionBudget {
         let deepest = self.charge(ty, depth)?;
         let mut result = Ok(());
         ty.subst_mut_fn(&mut |param| {
-            let arg = *substitutions.get(param)?;
+            let arg = *substitutions.get(&param.id())?;
             result = result.and_then(|()| self.charge(arg, deepest).map(|_| ()));
             result.is_ok().then(|| arg.clone())
         });
@@ -1837,7 +1836,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 if let Type::Quantified(q) = middle
                     && q.is_type_var_tuple()
                 {
-                    vec![Iterable::OfTypeVarTuple((**q).clone())]
+                    vec![Iterable::OfTypeVarTuple(q.clone())]
                 } else {
                     self.iterate(middle, range, errors, orig_context)
                 }
@@ -5220,14 +5219,14 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
     /// The class whose MRO a `super` call searches for a second argument of this type,
     /// together with how the argument relates to that class. A type variable searches
     /// its bound's MRO, while attributes found there bind to the variable itself.
-    fn super_obj_class<'t>(&'t self, ty: &'t Type) -> Option<(&'t ClassType, SuperReceiver)> {
+    fn super_obj_class(&self, ty: &Type) -> Option<(ClassType, SuperReceiver)> {
         match ty {
-            Type::ClassType(cls) => Some((cls, SuperReceiver::Exact)),
-            Type::SelfType(cls) => Some((cls, SuperReceiver::SelfType)),
+            Type::ClassType(cls) => Some((cls.clone(), SuperReceiver::Exact)),
+            Type::SelfType(cls) => Some((cls.clone(), SuperReceiver::SelfType)),
             Type::Quantified(q)
-                if let Restriction::Bound(Type::ClassType(cls)) = q.restriction(self) =>
+                if let Restriction::Bound(Type::ClassType(cls)) = &*q.restriction(self) =>
             {
-                Some((cls, SuperReceiver::TypeVar((**q).clone())))
+                Some((cls.clone(), SuperReceiver::TypeVar(q.clone())))
             }
             _ => None,
         }
@@ -5289,16 +5288,17 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 match obj_ty {
                     Type::Any(style) => style.propagate(),
                     Type::Quantified(q)
-                        if let Restriction::Bound(Type::Any(style)) = q.restriction(self) =>
+                        if let Restriction::Bound(Type::Any(style)) = &*q.restriction(self) =>
                     {
                         style.propagate()
                     }
                     Type::Quantified(q)
-                        if let Restriction::Bound(Type::Type(bound)) = q.restriction(self)
-                            && let Type::ClassType(obj_cls) = &**bound =>
+                        if let Restriction::Bound(Type::Type(bound)) =
+                            q.restriction(self).into_owned()
+                            && let Type::ClassType(obj_cls) = *bound =>
                     {
                         // The variable denotes a class object, but `Self` denotes its instances.
-                        make_super_instance(obj_cls, &|| {
+                        make_super_instance(&obj_cls, &|| {
                             SuperObj::Class(obj_cls.clone(), SuperReceiver::Exact)
                         })
                     }
@@ -5309,12 +5309,12 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                         })
                     }
                     Type::Type(f) if let Some((obj_cls, receiver)) = self.super_obj_class(f) => {
-                        make_super_instance(obj_cls, &|| {
+                        make_super_instance(&obj_cls, &|| {
                             SuperObj::Class(obj_cls.clone(), receiver.clone())
                         })
                     }
                     _ if let Some((obj_cls, receiver)) = self.super_obj_class(obj_ty) => {
-                        make_super_instance(obj_cls, &|| {
+                        make_super_instance(&obj_cls, &|| {
                             SuperObj::Instance(obj_cls.clone(), receiver.clone())
                         })
                     }
@@ -5983,7 +5983,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
             let Some((q, Some(narrowed))) = param_ty.as_quantified() else {
                 continue;
             };
-            let Restriction::Constraints(constraints) = q.restriction(self) else {
+            let Restriction::Constraints(constraints) = &*q.restriction(self) else {
                 continue;
             };
             if let [c] = constraints
@@ -9425,7 +9425,7 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 let mut aliased_type =
                     self.untype_opt_impl(ta.as_type(), range, errors, context, annotated_metadata)?;
                 if let Type::Union(f) = &mut aliased_type {
-                    f.display_name = IdentityIgnored(
+                    f.set_alias(
                         (!ta.is_generic.0).then(|| (self.module().name(), (*ta.name).clone())),
                     );
                 }
@@ -9471,8 +9471,8 @@ impl<'ctx, 'answer, Ans: LookupAnswer> AnswersSolver<'ctx, 'answer, Ans> {
                 errors,
                 context,
             )),
-            Type::ArgsValue(q) => Some(self.heap.mk_args(*q)),
-            Type::KwargsValue(q) => Some(self.heap.mk_kwargs(*q)),
+            Type::ArgsValue(q) => Some(self.heap.mk_args(q)),
+            Type::KwargsValue(q) => Some(self.heap.mk_kwargs(q)),
             // Int and Tensor are already type forms.
             ty @ Type::Int(_) => Some(ty),
             ty @ Type::IntTuple(_) => Some(ty),
